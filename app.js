@@ -13139,12 +13139,108 @@ function renderHomePlaylists(list) {
   var _srcTestedThisSession = typeof WeakSet === "function" ? new WeakSet() : null;
   var _srcTestPromises = typeof WeakMap === "function" ? new WeakMap() : null;
   var _autoSrcTestStarted = false;
+  // —— 音源测试结果后台缓存：先显示上次结果，再后台静默重测更新 ——
+  var SRC_TEST_CACHE_KEY = "aq_src_test_cache_v1";
+  var SRC_TEST_CACHE_TTL = 6 * 60 * 60 * 1000; // 超过 6 小时视为过期，优先重测
+  var _srcTestCache = null;
+  function srcTestCacheKey(src) {
+    if (!src) return "";
+    if (src.id) return "id:" + src.id;
+    return "n:" + String(src.name || "") + "|" + String(src.jsUrl || src.url || "");
+  }
+  function loadSrcTestCache() {
+    if (_srcTestCache) return _srcTestCache;
+    var data = null;
+    try { data = JSON.parse(localStorage.getItem(SRC_TEST_CACHE_KEY) || "null"); } catch (e) {}
+    // 版本号校验：旧格式/损坏数据直接丢弃，防污染
+    if (!data || data.v !== 1 || !data.entries || typeof data.entries !== "object") {
+      data = { v: 1, entries: {} };
+    }
+    _srcTestCache = data;
+    return data;
+  }
+  function saveSrcTestCache() {
+    try { localStorage.setItem(SRC_TEST_CACHE_KEY, JSON.stringify(loadSrcTestCache())); } catch (e) {}
+  }
+  function sanitizeTestMap(map) {
+    var out = {};
+    if (map && typeof map === "object") {
+      Object.keys(map).forEach(function (k) {
+        if (map[k] === true || map[k] === false) out[k] = map[k];
+      });
+    }
+    return out;
+  }
+  // 打开网页先把上次缓存结果贴到卡片上（标注缓存），后台重测完再替换
+  function applySrcTestCache() {
+    var cache = loadSrcTestCache();
+    var liveKeys = {};
+    (S.sources || []).forEach(function (src) {
+      if (!src) return;
+      var key = srcTestCacheKey(src);
+      liveKeys[key] = true;
+      var ent = cache.entries[key];
+      if (ent && typeof ent.ok === "boolean" && ent.at) {
+        src._test = { ok: ent.ok, at: ent.at };
+        src._qtest = { ok: ent.ok, at: ent.at };
+        src._qmap = sanitizeTestMap(ent.qmap);
+        src._platmap = sanitizeTestMap(ent.platmap);
+        src._testCached = true;
+        src._testCacheAt = ent.at;
+      }
+    });
+    // 源被删后清理对应缓存条目
+    var dirty = false;
+    Object.keys(cache.entries).forEach(function (k) {
+      if (!liveKeys[k]) { delete cache.entries[k]; dirty = true; }
+    });
+    if (dirty) saveSrcTestCache();
+  }
+  function recordSrcTestCache(src) {
+    if (!src || !src._test || typeof src._test.ok !== "boolean") return;
+    var cache = loadSrcTestCache();
+    cache.entries[srcTestCacheKey(src)] = {
+      ok: !!src._test.ok,
+      at: src._test.at || Date.now(),
+      qmap: sanitizeTestMap(src._qmap),
+      platmap: sanitizeTestMap(src._platmap),
+    };
+    saveSrcTestCache();
+  }
+  function dropSrcTestCache(src) {
+    var cache = loadSrcTestCache();
+    var key = srcTestCacheKey(src);
+    if (cache.entries[key]) { delete cache.entries[key]; saveSrcTestCache(); }
+  }
+  function srcTestCacheAge(src) {
+    if (!src || !src._testCacheAt) return Infinity;
+    return Date.now() - src._testCacheAt;
+  }
+  function fmtTestCacheTime(at) {
+    try {
+      var d = new Date(at);
+      var hh = ("0" + d.getHours()).slice(-2);
+      var mm = ("0" + d.getMinutes()).slice(-2);
+      var today = new Date();
+      if (d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate()) {
+        return hh + ":" + mm;
+      }
+      return (d.getMonth() + 1) + "/" + d.getDate() + " " + hh + ":" + mm;
+    } catch (e) { return ""; }
+  }
   function srcTestStatusHtml(src) {
+    // 有上次结果（缓存或本轮已测）时始终先显示结果，后台重测不闪回排队/测试中
+    if (src && src._test && typeof src._test.ok === "boolean") {
+      var html = '<span class="src-qchip ' + (src._test.ok ? "ok" : "fail") + '">' + (src._test.ok ? "可用" : "不可用") + "</span>";
+      if (src._testCached) {
+        html += '<span class="src-qchip" title="上次测试结果，后台更新中">缓存 ' + fmtTestCacheTime(src._testCacheAt) + "</span>";
+      } else if (src._testing) {
+        html += '<span class="src-qchip testing">更新中</span>';
+      }
+      return html;
+    }
     if (src && src._testing) return '<span class="src-qchip testing">测试中</span>';
     if (src && src._autoQueued) return '<span class="src-qchip testing">排队中</span>';
-    if (src && src._test && typeof src._test.ok === "boolean") {
-      return '<span class="src-qchip ' + (src._test.ok ? "ok" : "fail") + '">' + (src._test.ok ? "可用" : "不可用") + "</span>";
-    }
     return '<span class="src-side-empty">未测</span>';
   }
 
@@ -13162,6 +13258,7 @@ function renderHomePlaylists(list) {
       var platRowHtml = '<div class="src-plat-row">';
       plats.forEach(function (p) {
         var st = src._platmap && src._platmap[p];
+        if (st == null && src._prevPlatmap) st = src._prevPlatmap[p];
         var cls = st === true ? "ok" : st === false ? "fail" : (src._testing ? "testing" : "");
         platRowHtml += '<span class="src-platchip ' + cls + '">' + (PLATFORM_LABEL[p] || p) + "</span>";
       });
@@ -13169,9 +13266,10 @@ function renderHomePlaylists(list) {
 
       // 右侧音质芯片（与平台测试联动：通过则绿）
       var sideHtml = srcTestStatusHtml(src);
-      if (src._qmap && typeof src._qmap === "object") {
+      if ((src._qmap && typeof src._qmap === "object") || src._prevQmap) {
         SRC_Q_LEVELS.forEach(function (lv) {
-          var st = src._qmap[lv.q];
+          var st = src._qmap ? src._qmap[lv.q] : null;
+          if (st == null && src._prevQmap) st = src._prevQmap[lv.q];
           var cls = st === true ? "ok" : st === false ? "fail" : (src._testing ? "testing" : "");
           sideHtml += '<span class="src-qchip ' + cls + '">' + lv.lab + "</span>";
         });
@@ -13201,6 +13299,10 @@ function renderHomePlaylists(list) {
             delete o._testing;
             delete o._autoQueued;
             delete o._testToken;
+            delete o._testCached;
+            delete o._testCacheAt;
+            delete o._prevQmap;
+            delete o._prevPlatmap;
             return o;
           });
           saveJSON("aq_sources", snap);
@@ -13209,6 +13311,10 @@ function renderHomePlaylists(list) {
         }
         renderSrcList();
         try { syncPlatBtn(); } catch (e) {}
+        // 重新启用且缓存过期/无缓存时后台补测
+        if (src.enabled && srcTestCacheAge(src) > SRC_TEST_CACHE_TTL && !src._testing) {
+          try { testOneSource(src, idx, { silent: true, auto: true }); } catch (eEnTest) {}
+        }
         try {
           var n = (S.sources || []).filter(function (x) { return x && x.enabled; }).length;
           toast(src.enabled
@@ -13234,6 +13340,7 @@ function renderHomePlaylists(list) {
       if (src._testing) testBtn.disabled = true;
       if (!src.builtin) {
         mkBtn("删除", "danger", function () {
+          try { dropSrcTestCache(src); } catch (eDrop) {}
           S.sources.splice(idx, 1);
           saveJSON("aq_sources", S.sources);
           renderSrcList();
@@ -13324,6 +13431,9 @@ function renderHomePlaylists(list) {
       src._testToken = token;
       src._testing = true;
       delete src._autoQueued;
+      // 重测期间保留上次芯片状态作底图，逐项被新结果覆盖，不闪回空白
+      if (src._qmap && Object.keys(src._qmap).length) src._prevQmap = Object.assign({}, src._qmap);
+      if (src._platmap && Object.keys(src._platmap).length) src._prevPlatmap = Object.assign({}, src._platmap);
       src._qmap = {};
       src._platmap = {};
       SRC_Q_LEVELS.forEach(function (lv) { src._qmap[lv.q] = null; });
@@ -13354,6 +13464,12 @@ function renderHomePlaylists(list) {
           // 自动测试只标记结果，不自动禁用或删除失败源
           src._test = { ok: okN > 0, at: Date.now() };
           src._qtest = { ok: okN > 0, at: Date.now() };
+          src._testCached = false;
+          src._testCacheAt = src._test.at;
+          delete src._prevQmap;
+          delete src._prevPlatmap;
+          // 测完写入后台缓存，下次打开先显示这次结果
+          try { recordSrcTestCache(src); } catch (eCache) {}
           try {
             // 持久化时去掉运行态，避免刷新后卡死
             var snap = (S.sources || []).map(function (s) {
@@ -13385,13 +13501,24 @@ function renderHomePlaylists(list) {
   async function autoTestAllSources() {
     if (_autoSrcTestStarted) return;
     _autoSrcTestStarted = true;
-    var queue = (S.sources || []).filter(function (src) {
+    var all = (S.sources || []).filter(function (src) {
       return src && !(_srcTestedThisSession && _srcTestedThisSession.has(src));
     });
-    queue.forEach(function (src) { src._autoQueued = true; });
+    // 无缓存/已过期（>6h）优先重测；未过期缓存先显示，后台低优先级慢慢刷新
+    var urgent = all.filter(function (src) { return srcTestCacheAge(src) > SRC_TEST_CACHE_TTL; });
+    var fresh = all.filter(function (src) { return srcTestCacheAge(src) <= SRC_TEST_CACHE_TTL; });
+    var queue = urgent.concat(fresh);
+    // 只有无缓存的才显示排队；有缓存结果的保持显示缓存，不闪回排队状态
+    queue.forEach(function (src) { if (!src._test) src._autoQueued = true; });
     renderSrcList();
+    var freshStarted = false;
     for (var i = 0; i < queue.length; i++) {
       var src = queue[i];
+      // 未过期缓存批次延迟启动，避免每次打开都立刻打接口
+      if (!freshStarted && fresh.indexOf(src) >= 0) {
+        freshStarted = true;
+        await new Promise(function (resolve) { setTimeout(resolve, 20000); });
+      }
       // 用户已删除该源，或已手动测过，则跳过
       if ((S.sources || []).indexOf(src) < 0) continue;
       if (_srcTestedThisSession && _srcTestedThisSession.has(src)) {
@@ -13566,10 +13693,13 @@ function renderHomePlaylists(list) {
           else item.url = url.replace(/\/$/, "");
         }
         saveJSON("aq_sources", S.sources);
+        // 编辑后旧缓存可能不对应新地址，清掉并后台补测
+        try { dropSrcTestCache(item); delete item._test; delete item._qmap; delete item._platmap; item._testCached = false; } catch (eDrop2) {}
         renderSrcList();
         try { syncPlatBtn(); } catch (e2) {}
         closeSrcEditor();
         toast("已保存音源：" + name);
+        try { testOneSource(item, i, { silent: true, auto: true }); } catch (eEditTest) {}
       });
     }
     ed._idx = idx;
@@ -13678,6 +13808,8 @@ function renderHomePlaylists(list) {
       if ($("#srcName")) $("#srcName").value = "";
       if ($("#srcJsUrl")) $("#srcJsUrl").value = "";
       renderSrcList();
+      // 新源无缓存，后台补测一次并写入缓存
+      try { testOneSource(item, (S.sources || []).indexOf(item), { silent: true, auto: true }); } catch (eNewTest) {}
       var h3 = document.querySelector("#page-set .set-hint");
       if (h3) h3.textContent = "已导入：" + name + "（" + Math.round(script.length / 1024) + " KB）";
     } catch (err) {
@@ -13745,6 +13877,7 @@ function renderHomePlaylists(list) {
         if ($("#srcName")) $("#srcName").value = "";
         renderSrcList();
         toast("已导入本地音源：" + name);
+        try { testOneSource(item, (S.sources || []).indexOf(item), { silent: true, auto: true }); } catch (eNewTest2) {}
       } catch (err) {
         console.warn(err);
         toast("本地导入失败");
@@ -13755,6 +13888,8 @@ function renderHomePlaylists(list) {
     reader.readAsText(file);
   });
 
+  // 先贴上次测试缓存结果立即显示，再后台静默重测更新
+  try { applySrcTestCache(); } catch (eCacheApply) {}
   renderSrcList();
   try { syncPlatBtn(); } catch (e) {}
   // 打开网页自动后台测试音源管理里的音源（逐个测，不阻塞页面/播放）
